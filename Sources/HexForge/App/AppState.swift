@@ -143,6 +143,19 @@ final class AppState: ObservableObject {
     @Published var cloneDestination = ""
     @Published var cloneBlockSize = 1 << 20
     @Published var cloneVerify = false
+    @Published var cloneWholeMedia = true
+    @Published var cloneStartSector: Int64 = 0
+    @Published var cloneTargetSector: Int64 = 0
+    @Published var cloneSectorCount: Int64 = 0
+    @Published var cloneSectorSize = 512
+    @Published var cloneQuiet = true
+    @Published var cloneBadFillEnabled = true
+    @Published var cloneBadFill = "UNREADABLESECTOR"
+    @Published var cloneSimultaneousIO = false
+    @Published var cloneReverse = false
+    @Published var cloneSkipBadEnabled = false
+    @Published var cloneSkipBadSectors: Int64 = 5
+    @Published var cloneLog = ""
     @Published var isCloning = false
     @Published var cloneProgress: Double = 0
     @Published var cloneTotalBytes: Int64 = 0
@@ -1367,12 +1380,28 @@ final class AppState: ObservableObject {
         var options = DiskCloner.Options()
         options.blockSize = cloneBlockSize
         options.verify = cloneVerify
+        options.sectorSize = max(512, cloneSectorSize)
+        options.wholeMedia = cloneWholeMedia
+        options.startSector = cloneStartSector
+        options.targetSector = cloneTargetSector
+        options.sectorCount = cloneSectorCount
+        options.reverse = cloneReverse
+        options.simultaneousIO = cloneSimultaneousIO
+        options.skipBadSectors = cloneSkipBadEnabled ? Int(max(0, cloneSkipBadSectors)) : 0
+        options.quiet = cloneQuiet
+        if cloneBadFillEnabled, !cloneBadFill.isEmpty {
+            options.badSectorFill = Array(cloneBadFill.utf8)
+        }
 
         let cloner = DiskCloner()
         self.cloner = cloner
         isCloning = true
         cloneProgress = 0
-        cloneTotalBytes = DiskCloner.size(of: URL(fileURLWithPath: source))
+        cloneLog = ""
+        let sourceSize = DiskCloner.size(of: URL(fileURLWithPath: source))
+        cloneTotalBytes = cloneWholeMedia
+            ? max(0, sourceSize - cloneStartSector * Int64(options.sectorSize))
+            : max(0, cloneSectorCount * Int64(options.sectorSize))
         cloneStatus = L.t("Cloning…")
         statusMessage = L.f("Cloning %@", source)
 
@@ -1380,7 +1409,8 @@ final class AppState: ObservableObject {
             do {
                 try cloner.clone(from: URL(fileURLWithPath: source),
                                  to: URL(fileURLWithPath: destination),
-                                 options: options) { done, total in
+                                 options: options,
+                                 progress: { done, total in
                     DispatchQueue.main.async {
                         if total > 0 {
                             self.cloneTotalBytes = total
@@ -1390,7 +1420,14 @@ final class AppState: ObservableObject {
                             self.cloneStatus = L.f("%@ copied", self.byteCountString(Int(done)))
                         }
                     }
-                }
+                }, log: { line in
+                    DispatchQueue.main.async {
+                        self.cloneLog += (self.cloneLog.isEmpty ? "" : "\n") + line
+                        if self.cloneLog.count > 20_000 {
+                            self.cloneLog = String(self.cloneLog.suffix(20_000))
+                        }
+                    }
+                })
                 DispatchQueue.main.async {
                     self.isCloning = false
                     self.cloneProgress = 1
