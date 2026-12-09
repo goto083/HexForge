@@ -527,6 +527,15 @@ final class HexCanvasView: NSView {
         paste.isEnabled = !state.isReadOnly
         menu.addItem(paste)
 
+        menu.addItem(.separator())
+
+        let export = NSMenuItem(title: L.t("Copy to New File…"),
+                                action: #selector(menuCopyToNewFile(_:)),
+                                keyEquivalent: "")
+        export.target = self
+        export.representedObject = target
+        menu.addItem(export)
+
         return menu
     }
 
@@ -548,6 +557,11 @@ final class HexCanvasView: NSView {
     @objc private func menuPasteHex(_ sender: NSMenuItem) {
         guard let target = sender.representedObject as? Int else { return }
         state?.pasteHex(at: target)
+    }
+
+    @objc private func menuCopyToNewFile(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? Int else { return }
+        state?.copySelectionToNewFile(at: target)
     }
 
     // MARK: Keyboard

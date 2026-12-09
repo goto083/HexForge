@@ -22,6 +22,8 @@ extension L10n {
         "Begin Block": "选块开始",
         "End Block": "选块结束",
         "Copy Hex": "复制十六进制选块",
+        "Copy to New File…": "复制到新文件…",
+        "Exporting %@…": "正在导出 %@…",
         "Paste Hex": "粘贴十六进制",
         "Block start at 0x%@": "选块开始于 0x%@",
         "Clear Highlights": "清除高亮",

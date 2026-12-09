@@ -712,6 +712,48 @@ final class AppState: ObservableObject {
         bump()
     }
 
+    /// Saves the selected bytes (or the sector under the caret when there is
+    /// no selection) to a new file picked by the user. Runs in the background
+    /// and streams in 1 MiB chunks so a huge device selection stays flat.
+    func copySelectionToNewFile(at offset: Int? = nil) {
+        guard size > 0 else { return }
+
+        let range: Range<Int>
+        if hasSelection {
+            range = selectionRange
+        } else {
+            let anchorOffset = max(0, min(offset ?? cursor, size - 1))
+            let start = sectorStart(anchorOffset / max(1, sectorSize))
+            range = start..<min(start + max(1, sectorSize), size)
+        }
+        guard !range.isEmpty else { return }
+
+        let panel = NSSavePanel()
+        let base = document.url?.lastPathComponent ?? "hexdump"
+        let stem = (base as NSString).deletingPathExtension
+        let startHex = String(range.lowerBound, radix: 16).uppercased()
+        let endHex = String(range.upperBound - 1, radix: 16).uppercased()
+        panel.nameFieldStringValue = "\(stem)-\(startHex)-\(endHex).bin"
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+
+        statusMessage = L.f("Exporting %@…", destination.lastPathComponent)
+        bump()
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try self.document.export(range: range, to: destination)
+                DispatchQueue.main.async {
+                    self.statusMessage = L.f("Saved %@", destination.lastPathComponent)
+                    self.bump()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.statusMessage = L.f("Save failed: %@", error.localizedDescription)
+                    self.bump()
+                }
+            }
+        }
+    }
+
     // MARK: - Undo / redo
 
     func undo() {

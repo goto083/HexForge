@@ -4,11 +4,13 @@ import Darwin
 enum DocumentError: LocalizedError {
     case readOnly
     case cannotOpen
+    case writeFailed
 
     var errorDescription: String? {
         switch self {
-        case .readOnly:   return "This source (raw device) is read-only."
-        case .cannotOpen: return "Unable to open the file."
+        case .readOnly:    return "This source (raw device) is read-only."
+        case .cannotOpen:  return "Unable to open the file."
+        case .writeFailed: return "Unable to write the file."
         }
     }
 }
@@ -809,6 +811,35 @@ final class HexDocument {
     }
 
     // MARK: - Saving
+
+    /// Writes a byte range to a brand-new file in 1 MiB chunks. Used by
+    /// "Copy to New File"; memory stays flat even for a gigabytes-wide
+    /// selection taken from a raw device.
+    func export(range: Range<Int>, to destination: URL) throws {
+        let lo = max(0, range.lowerBound)
+        let hi = min(size, range.upperBound)
+        guard lo < hi else { return }
+
+        let fm = FileManager.default
+        guard fm.createFile(atPath: destination.path, contents: nil) else {
+            throw DocumentError.writeFailed
+        }
+        do {
+            let handle = try FileHandle(forWritingTo: destination)
+            defer { try? handle.close() }
+
+            let chunkSize = 1 << 20
+            var offset = lo
+            while offset < hi {
+                let end = min(offset + chunkSize, hi)
+                try handle.write(contentsOf: bytes(in: offset..<end))
+                offset = end
+            }
+        } catch {
+            try? fm.removeItem(at: destination)
+            throw error
+        }
+    }
 
     func save(to destination: URL) throws {
         if isDevice, destination == url {
