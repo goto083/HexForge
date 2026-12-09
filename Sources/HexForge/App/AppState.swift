@@ -187,11 +187,21 @@ final class AppState: ObservableObject {
     @Published var transformStatus = ""
 
     // Find / replace options
-    @Published var findMode: FindMode = .hex
-    @Published var findHex = ""
-    @Published var findText = ""
+    @Published var findMode: FindMode = .hex { didSet { invalidateFindMatches() } }
+    @Published var findHex = "" { didSet { invalidateFindMatches() } }
+    @Published var findText = "" { didSet { invalidateFindMatches() } }
     @Published var replaceWith = ""
-    @Published var caseSensitive = true
+    @Published var caseSensitive = true { didSet { invalidateFindMatches() } }
+
+    // Counted / highlighted matches of the Find & Replace pattern
+    @Published var findMatchOffsets: Set<Int> = []
+    @Published var findMatchCount = 0
+    @Published var findMatchLimitReached = false
+    @Published var isCountingFindMatches = false
+    private var findMatchGeneration = 0
+    private var findCountToken = 0
+    /// Cap on highlighted matches; the count stops here on pathological patterns.
+    static let findHighlightLimit = 200_000
 
     // Search (WinHex-style find panel)
     @Published var showSearch = false
@@ -303,6 +313,9 @@ final class AppState: ObservableObject {
     @Published var scrollToken = 0
 
     private var nibbleHigh = true
+    /// Offset marked with "Begin Block". While set, plain cursor moves keep the
+    /// anchor there so "End Block" closes the range.
+    private(set) var blockStart: Int?
 
     init(document: HexDocument = HexDocument()) {
         self.document = document
@@ -336,6 +349,10 @@ final class AppState: ObservableObject {
 
     func bump() {
         revision &+= 1
+        // Any edit invalidates highlights computed against the previous bytes.
+        if !findMatchOffsets.isEmpty && findMatchGeneration != document.editGeneration {
+            clearFindMatches(announce: false)
+        }
     }
 
     // MARK: - Cursor movement
@@ -345,7 +362,7 @@ final class AppState: ObservableObject {
         let clamped = max(0, min(offset, size - 1))
         cursor = clamped
         nibbleHigh = true
-        if !extend { anchor = clamped }
+        if !extend { anchor = blockStart ?? clamped }
         // Ask the canvas to keep the caret in view for keyboard/mouse moves too.
         scrollToken &+= 1
         bump()
@@ -362,6 +379,7 @@ final class AppState: ObservableObject {
 
     func selectAll() {
         guard size > 0 else { return }
+        blockStart = nil
         anchor = 0
         cursor = size - 1
         statusMessage = L.f("Selected %d bytes", size)
@@ -538,6 +556,40 @@ final class AppState: ObservableObject {
         bump()
     }
 
+    // MARK: - Block markers
+
+    /// Marks the beginning of a block at `offset`. Afterwards a plain click or
+    /// caret move keeps the anchor here until "End Block" closes the range.
+    func beginBlock(at offset: Int) {
+        guard size > 0 else { return }
+        let clamped = max(0, min(offset, size - 1))
+        blockStart = clamped
+        anchor = clamped
+        cursor = clamped
+        nibbleHigh = true
+        statusMessage = L.f("Block start at 0x%@", String(clamped, radix: 16).uppercased())
+        bump()
+    }
+
+    /// Closes the block at `offset`, selecting everything since "Begin Block".
+    func endBlock(at offset: Int) {
+        guard size > 0 else { return }
+        let clamped = max(0, min(offset, size - 1))
+        if let start = blockStart { anchor = start }
+        cursor = clamped
+        blockStart = nil
+        nibbleHigh = true
+        if hasSelection {
+            let lo = min(anchor, cursor)
+            let hi = max(anchor, cursor)
+            statusMessage = L.f("Block: %@ - %@",
+                                String(lo, radix: 16).uppercased(),
+                                String(hi + 1, radix: 16).uppercased())
+        }
+        scrollToken &+= 1
+        bump()
+    }
+
     // MARK: - Clipboard
 
     func copy() {
@@ -593,6 +645,55 @@ final class AppState: ObservableObject {
         if written > 0 {
             anchor = cursor
             cursor = min(cursor + written - 1, max(0, size - 1))
+            nibbleHigh = true
+        }
+        statusMessage = L.f("Pasted %d byte(s)", written)
+        bump()
+    }
+
+    /// Copies the current block/selection as hex text regardless of pane focus.
+    /// Without a selection it copies the single byte at `offset` (or the caret).
+    func copyHex(at offset: Int? = nil) {
+        guard size > 0 else { return }
+        let range: Range<Int>
+        if hasSelection {
+            range = selectionRange
+        } else {
+            let o = max(0, min(offset ?? cursor, size - 1))
+            range = o..<(o + 1)
+        }
+        let bytes = document.bytes(in: range)
+        let string = bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(string, forType: .string)
+        statusMessage = L.f("Copied %d byte(s)", bytes.count)
+    }
+
+    /// Overwrites bytes with the hex text on the clipboard, starting at the
+    /// block start, `offset` or the caret. Length is never changed.
+    func pasteHex(at offset: Int? = nil) {
+        guard !document.isReadOnly else { return }
+        guard size > 0 else { statusMessage = L.t("Nothing to paste into — the file is empty."); return }
+        guard let text = NSPasteboard.general.string(forType: .string),
+              let pattern = BytePattern.parseHex(text), !pattern.bytes.isEmpty else {
+            statusMessage = L.t("Clipboard is not valid hex")
+            return
+        }
+        let bytes = pattern.bytes.map { $0 ?? 0x00 }
+        let start = max(0, min(hasSelection ? selectionRange.lowerBound : (offset ?? cursor), size - 1))
+        var position = start
+        var written = 0
+        for byte in bytes {
+            guard document.contains(offset: position) else { break }
+            document.setByte(byte, at: position)
+            position += 1
+            written += 1
+        }
+        blockStart = nil
+        if written > 0 {
+            anchor = start
+            cursor = min(start + written - 1, max(0, size - 1))
             nibbleHigh = true
         }
         statusMessage = L.f("Pasted %d byte(s)", written)
@@ -690,10 +791,12 @@ final class AppState: ObservableObject {
     }
 
     func selectMatch(at offset: Int, length: Int) {
-        anchor = offset
-        cursor = min(offset + max(0, length - 1), max(0, size - 1))
+        blockStart = nil
+        let start = max(0, min(offset, max(0, size - 1)))
+        anchor = start
+        cursor = min(start + max(0, length - 1), max(0, size - 1))
         nibbleHigh = true
-        statusMessage = L.f("Match at 0x%@", String(offset, radix: 16).uppercased())
+        statusMessage = L.f("Match at 0x%@", String(start, radix: 16).uppercased())
         scrollToken &+= 1
         bump()
     }
@@ -714,6 +817,76 @@ final class AppState: ObservableObject {
         }
         statusMessage = L.f("Replaced %d occurrence(s)", hits.count)
         bump()
+    }
+
+    // MARK: - Match count / highlight
+
+    /// Text shared by the panel and the status bar.
+    var findMatchCountText: String {
+        findMatchLimitReached
+            ? L.f("Found %d match(es) (limit reached)", findMatchCount)
+            : L.f("Found %d match(es)", findMatchCount)
+    }
+
+    /// Drops the highlights because the query itself changed.
+    private func invalidateFindMatches() {
+        findCountToken &+= 1
+        isCountingFindMatches = false
+        guard findMatchCount != 0 || !findMatchOffsets.isEmpty else { return }
+        findMatchOffsets = []
+        findMatchCount = 0
+        findMatchLimitReached = false
+    }
+
+    func clearFindMatches(announce: Bool = true) {
+        findCountToken &+= 1
+        isCountingFindMatches = false
+        guard findMatchCount != 0 || !findMatchOffsets.isEmpty else { return }
+        findMatchOffsets = []
+        findMatchCount = 0
+        findMatchLimitReached = false
+        if announce {
+            statusMessage = L.t("Highlights cleared")
+            bump()
+        }
+    }
+
+    /// Scans the whole document for the current pattern, counts every hit and
+    /// highlights them in the hex view. Runs off the main thread; the highlight
+    /// set stops growing at `findHighlightLimit`.
+    func countFindMatches() {
+        guard size > 0 else { statusMessage = L.t("Not found"); return }
+        guard let pattern = currentPattern() else {
+            statusMessage = L.t("Invalid search pattern")
+            return
+        }
+
+        let doc = document
+        let generation = doc.editGeneration
+        let range = 0..<size
+        let limit = Self.findHighlightLimit
+
+        findCountToken &+= 1
+        let token = findCountToken
+        isCountingFindMatches = true
+        statusMessage = L.t("Searching…")
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let hits = Finder.findAll(pattern: pattern, document: doc, in: range, limit: limit)
+            DispatchQueue.main.async {
+                guard let self, self.findCountToken == token else { return }
+                self.isCountingFindMatches = false
+                // The document was edited while scanning: the offsets are stale.
+                guard doc.editGeneration == generation else { return }
+
+                self.findMatchOffsets = Set(hits)
+                self.findMatchCount = hits.count
+                self.findMatchLimitReached = hits.count >= limit
+                self.findMatchGeneration = generation
+                self.statusMessage = hits.isEmpty ? L.t("Not found") : self.findMatchCountText
+                self.bump()
+            }
+        }
     }
 
     // MARK: - Hash
@@ -816,6 +989,7 @@ final class AppState: ObservableObject {
         selectedOffset = nil
         if showFileSystem { fsBrowser.open(using: self) }
         cursor = 0; anchor = 0; nibbleHigh = true
+        blockStart = nil
         if let signature = detectFormat() {
             statusMessage = L.f("Opened %@ · %@", url.lastPathComponent, signature.name)
         } else {
@@ -883,6 +1057,7 @@ final class AppState: ObservableObject {
         selectedOffset = nil
         if showFileSystem { fsBrowser.open(using: self) }
         cursor = 0; anchor = 0; nibbleHigh = true
+        blockStart = nil
 
         if let signature = detectFormat() {
             statusMessage = L.f("Opened device %@ · %@", path, signature.name)

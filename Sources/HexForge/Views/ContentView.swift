@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 struct ContentView: View {
     @EnvironmentObject var state: AppState
@@ -172,24 +173,37 @@ struct StatusBarView: View {
         value.formatted(.number.grouping(.automatic))
     }
 
+    /// Status-bar value with a right-click "Copy" item for its raw number.
+    private func copyable(_ display: String, copy value: String) -> some View {
+        Text(display)
+            .font(.system(.body, design: .monospaced))
+            .contextMenu {
+                Button(L.t("Copy")) {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(value, forType: .string)
+                }
+            }
+    }
+
     var body: some View {
         HStack(spacing: 16) {
             // Sector of the last *clicked* byte — keyboard caret moves do not
             // update it (WinHex-style readout), decimal with thousands separators.
-            Text(L.f("Sector: %@ / %@",
-                     clickedSector.map(grouped) ?? "—",
-                     grouped(totalSectors)))
-                .font(.system(.body, design: .monospaced))
+            copyable(L.f("Sector: %@ / %@",
+                         clickedSector.map(grouped) ?? "—",
+                         grouped(totalSectors)),
+                     copy: clickedSector.map(grouped) ?? "—")
             if state.hasSelection {
                 let lo = min(state.cursor, state.anchor)
                 let hi = max(state.cursor, state.anchor)
-                Text(L.f("Block: %@ - %@", grouped(lo), grouped(hi + 1)))
-                    .font(.system(.body, design: .monospaced))
-                Text(L.f("Block size: %d", state.selectionLength))
-                    .font(.system(.body, design: .monospaced))
+                copyable(L.f("Block: %@ - %@", grouped(lo), grouped(hi + 1)),
+                         copy: "\(grouped(lo)) - \(grouped(hi + 1))")
+                copyable(L.f("Block size: %d", state.selectionLength),
+                         copy: "\(state.selectionLength)")
             }
-            Text(L.f("Size: %@ (%d bytes)", state.byteCountString(state.size), state.size))
-                .font(.system(.body, design: .monospaced))
+            copyable(L.f("Size: %@ (%d bytes)", state.byteCountString(state.size), state.size),
+                     copy: "\(state.size)")
             Text(L.f("Pane: %@", L.t(state.activePane == .hex ? "Hex" : "ASCII")))
                 .font(.system(.body, design: .monospaced))
             if state.isReadOnly {

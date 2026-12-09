@@ -11,6 +11,7 @@ enum HexTheme {
     static let asciiText    = NSColor(calibratedRed: 0.52, green: 0.83, blue: 0.60, alpha: 1)
     static let selection    = NSColor(calibratedRed: 0.19, green: 0.34, blue: 0.58, alpha: 1)
     static let diff         = NSColor(calibratedRed: 0.55, green: 0.16, blue: 0.16, alpha: 1)
+    static let match        = NSColor(calibratedRed: 0.13, green: 0.44, blue: 0.40, alpha: 1)
     static let caret        = NSColor(calibratedRed: 0.98, green: 0.76, blue: 0.25, alpha: 1)
 }
 
@@ -33,7 +34,11 @@ struct HexEditorView: NSViewRepresentable {
         scroll.drawsBackground = true
         scroll.backgroundColor = HexTheme.background
         scroll.borderType = .noBorder
-        scroll.autohidesScrollers = true
+        scroll.autohidesScrollers = false
+        // The canvas is always dark, so force light (white) scrollers — the
+        // system dark-mode thumb otherwise blends into the background.
+        scroll.appearance = NSAppearance(named: .aqua)
+        scroll.scrollerStyle = .legacy
 
         let canvas = HexCanvasView()
         canvas.state = state
@@ -137,22 +142,46 @@ final class HexCanvasView: NSView {
 
     func scrollToCursor() {
         guard let state else { return }
-        let row = state.cursor / bytesPerRow
+        let total = max(1, totalRows)
+        let row = min(max(0, state.cursor / bytesPerRow), total - 1)
+        let viewportHeight = enclosingScrollView?.contentView.bounds.height ?? bounds.height
+
         if state.scrollCentered {
             // Jumps from the hit list / file system panel centre the target row
             // in the viewport so the surrounding bytes are readable.
             state.scrollCentered = false
-            let viewportHeight = enclosingScrollView?.contentView.bounds.height ?? bounds.height
-            var y = headerHeight + CGFloat(row) * rowHeight - (viewportHeight - rowHeight) / 2
-            y = max(0, min(y, bounds.height - viewportHeight))
-            scroll(NSPoint(x: 0, y: y))
+            let y = headerHeight + CGFloat(row) * rowHeight - (viewportHeight - rowHeight) / 2
+            scrollTo(y: y)
             return
         }
-        // Full-width rect keeps the caret vertically visible without resetting the
-        // horizontal scroll position.
-        let rect = NSRect(x: 0, y: headerHeight + CGFloat(row) * rowHeight,
-                          width: max(1, bounds.width), height: rowHeight)
-        scrollToVisible(rect)
+
+        // Minimal scroll: keep the caret row inside the viewport. The column
+        // header is pinned over the top `headerHeight` points, so the usable
+        // data band starts that much lower.
+        let caretTop = headerHeight + CGFloat(row) * rowHeight
+        let caretBottom = caretTop + rowHeight
+        let currentY = enclosingScrollView?.contentView.bounds.origin.y ?? 0
+        let visibleTop = currentY + headerHeight
+        var targetY = currentY
+        if caretTop < visibleTop {
+            targetY = caretTop - headerHeight
+        } else if caretBottom > currentY + viewportHeight {
+            targetY = caretBottom - viewportHeight
+        }
+        scrollTo(y: targetY)
+    }
+
+    /// Scrolls the enclosing clip view to `y` (document coordinates), clamped to
+    /// the document. `NSClipView.scroll(to:)` is far more reliable than
+    /// `scrollToVisible` for frames that are billions of points tall — the
+    /// latter can leave the viewport outside the content, i.e. a black canvas.
+    private func scrollTo(y: CGFloat) {
+        guard let clip = enclosingScrollView?.contentView else { return }
+        let maxY = max(0, bounds.height - clip.bounds.height)
+        let target = NSPoint(x: clip.bounds.origin.x, y: max(0, min(y, maxY)))
+        clip.scroll(to: target)
+        enclosingScrollView?.reflectScrolledClipView(clip)
+        setNeedsDisplay(visibleRect)
     }
 
     override func viewDidMoveToWindow() {
@@ -213,8 +242,15 @@ final class HexCanvasView: NSView {
 
         let rh = rowHeight
         let header = headerHeight
-        let firstRow = max(0, Int(floor((dirtyRect.minY - header) / rh)))
-        let lastRow = min(totalRows - 1, Int(ceil((dirtyRect.maxY - header) / rh)))
+        // Only draw rows that are actually on screen. After a jump deep into a
+        // multi-GB file AppKit can mark the whole (multi-billion-point tall)
+        // canvas dirty; drawing every row froze the app on a black pane.
+        let visible = visibleRect.intersection(dirtyRect)
+        guard !visible.isEmpty else { return }
+        let firstRow = max(0, Int(floor((visible.minY - header) / rh)))
+        var lastRow = min(totalRows - 1, Int(ceil((visible.maxY - header) / rh)))
+        // Hard safety cap: never loop over more rows than a few screens.
+        lastRow = min(lastRow, firstRow + 300)
 
         let hasSelection = state.hasSelection
         let selLo = hasSelection ? min(state.cursor, state.anchor) : -1
@@ -252,6 +288,20 @@ final class HexCanvasView: NSView {
                     let offset = base + column
                     guard offset < state.size, state.compareDiffOffsets.contains(offset) else { continue }
                     HexTheme.diff.setFill()
+                    NSRect(x: hexColumnX(column) - 1, y: y, width: charWidth * 2 + 2, height: rh).fill()
+                    if showAscii {
+                        NSRect(x: asciiOriginX + CGFloat(column) * charWidth, y: y, width: charWidth, height: rh).fill()
+                    }
+                }
+            }
+
+            // Highlight every match of the Find & Replace pattern. Drawn before
+            // the selection so a selected range still reads as selected.
+            if !state.findMatchOffsets.isEmpty {
+                for column in 0..<bytesPerRow {
+                    let offset = base + column
+                    guard offset < state.size, state.findMatchOffsets.contains(offset) else { continue }
+                    HexTheme.match.setFill()
                     NSRect(x: hexColumnX(column) - 1, y: y, width: charWidth * 2 + 2, height: rh).fill()
                     if showAscii {
                         NSRect(x: asciiOriginX + CGFloat(column) * charWidth, y: y, width: charWidth, height: rh).fill()
@@ -367,7 +417,8 @@ final class HexCanvasView: NSView {
     }
 
     private func drawCaret() {
-        guard let state, state.size > 0, window?.firstResponder === self else { return }
+        guard let state, state.size > 0, state.cursor >= 0, state.cursor < state.size,
+              window?.firstResponder === self else { return }
         let row = state.cursor / bytesPerRow
         let column = state.cursor % bytesPerRow
         let y = headerHeight + CGFloat(row) * rowHeight
@@ -429,6 +480,74 @@ final class HexCanvasView: NSView {
         column = max(0, min(column, bytesPerRow - 1))
         let offset = base + column
         return max(0, min(offset, max(0, size - 1)))
+    }
+
+    // MARK: Context menu
+
+    /// Right-click menu on the hex canvas: WinHex-style block markers plus
+    /// hex clipboard actions.
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let state, state.size > 0 else { return nil }
+        let point = convert(event.locationInWindow, from: nil)
+        let target = offset(at: point)
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let begin = NSMenuItem(title: L.t("Begin Block"),
+                               action: #selector(menuBeginBlock(_:)),
+                               keyEquivalent: "1")
+        begin.keyEquivalentModifierMask = [.option]
+        begin.target = self
+        begin.representedObject = target
+        menu.addItem(begin)
+
+        let end = NSMenuItem(title: L.t("End Block"),
+                             action: #selector(menuEndBlock(_:)),
+                             keyEquivalent: "2")
+        end.keyEquivalentModifierMask = [.option]
+        end.target = self
+        end.representedObject = target
+        menu.addItem(end)
+
+        menu.addItem(.separator())
+
+        let copy = NSMenuItem(title: L.t("Copy Hex"),
+                              action: #selector(menuCopyHex(_:)),
+                              keyEquivalent: "")
+        copy.target = self
+        copy.representedObject = target
+        menu.addItem(copy)
+
+        let paste = NSMenuItem(title: L.t("Paste Hex"),
+                               action: #selector(menuPasteHex(_:)),
+                               keyEquivalent: "")
+        paste.target = self
+        paste.representedObject = target
+        paste.isEnabled = !state.isReadOnly
+        menu.addItem(paste)
+
+        return menu
+    }
+
+    @objc private func menuBeginBlock(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? Int else { return }
+        state?.beginBlock(at: target)
+    }
+
+    @objc private func menuEndBlock(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? Int else { return }
+        state?.endBlock(at: target)
+    }
+
+    @objc private func menuCopyHex(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? Int else { return }
+        state?.copyHex(at: target)
+    }
+
+    @objc private func menuPasteHex(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? Int else { return }
+        state?.pasteHex(at: target)
     }
 
     // MARK: Keyboard

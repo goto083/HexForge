@@ -328,6 +328,11 @@ final class HexDocument {
     private var undoStack: [Edit] = []
     private var redoStack: [Edit] = []
 
+    /// Bumped on every content change (edit, undo/redo, load). Lets callers
+    /// invalidate derived data — such as highlighted search matches — without
+    /// having to hook every individual edit path.
+    private(set) var editGeneration = 0
+
     var fileName: String { url?.lastPathComponent ?? "Untitled" }
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
@@ -347,6 +352,7 @@ final class HexDocument {
         undoStack.removeAll()
         redoStack.removeAll()
         isDirty = false
+        editGeneration &+= 1
 
         guard let url else {
             self.url = nil
@@ -456,6 +462,7 @@ final class HexDocument {
         isDirty = false
         url = nil
         isReadOnly = false
+        editGeneration &+= 1
         rebuildIndex()
     }
 
@@ -625,6 +632,7 @@ final class HexDocument {
         chunks = coalesce(rebuilt)
         rebuildIndex()
         isDirty = true
+        editGeneration &+= 1
 
         if recordUndo {
             undoStack.append(Edit(offset: lo, removed: removed, inserted: newChunks))

@@ -44,9 +44,28 @@ struct FindView: View {
                 .font(.caption)
                 .foregroundColor(.secondary)
 
+            HStack(spacing: 10) {
+                Button(L.t("Count All Matches")) { state.countFindMatches() }
+                    .disabled(state.isCountingFindMatches || state.size == 0)
+                if state.isCountingFindMatches {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Spacer()
+                if state.findMatchCount > 0 || !state.findMatchOffsets.isEmpty {
+                    Text(state.findMatchCountText)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Button(L.t("Clear Highlights")) { state.clearFindMatches() }
+                        .buttonStyle(.link)
+                }
+            }
+
             HStack {
                 Button(L.t("Find Previous")) { state.findPrevious() }
+                    .keyboardShortcut("g", modifiers: [.command, .shift])
                 Button(L.t("Find Next")) { state.findNext() }
+                    .keyboardShortcut("g", modifiers: [.command])
                 Spacer()
                 Button(L.t("Replace All")) { state.replaceAll() }
                     .disabled(state.isReadOnly)

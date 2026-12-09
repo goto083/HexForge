@@ -946,8 +946,8 @@ final class FileSystemBrowser: ObservableObject {
 
     /// Navigate → jump to the directory record itself.
     func gotoDirectoryEntry(_ entry: FSEntry, using state: AppState) {
-        guard entry.entryOffset > 0, !entry.isSystem else { return }
-        state.anchor = min(entry.entryOffset + entry.entryLength - 1, state.size - 1)
+        guard entry.entryOffset >= 0, entry.entryOffset < state.size, !entry.isSystem else { return }
+        state.anchor = min(max(entry.entryOffset, entry.entryOffset + entry.entryLength - 1), state.size - 1)
         state.cursor = entry.entryOffset
         state.scrollCentered = true
         state.scrollToken &+= 1

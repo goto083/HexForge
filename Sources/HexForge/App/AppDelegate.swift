@@ -205,13 +205,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         editMenu.addItem(.separator())
         editMenu.addItem(item(L.t("Search…"), #selector(showSearch(_:)), "f", [.command]))
         editMenu.addItem(item(L.t("Find & Replace…"), #selector(showFind(_:)), "f", [.command, .option]))
-        editMenu.addItem(item(L.t("Toggle Search Results"), #selector(toggleSearchResults(_:)), "m", [.control]))
+        editMenu.addItem(item(L.t("Find Next"), #selector(findNextMatch(_:)), "g", [.command]))
+        editMenu.addItem(item(L.t("Find Previous"), #selector(findPreviousMatch(_:)), "g", [.command, .shift]))
+        editMenu.addItem(item(L.t("Toggle Search Results"), #selector(toggleSearchResults(_:)), "m", [.option]))
         editMenu.addItem(item(L.t("Goto Sector…"), #selector(showGotoSector(_:)), "g", [.control]))
         editMenu.addItem(item(L.t("Goto Offset…"), #selector(showGotoOffset(_:)), "g", [.option]))
         editMenu.addItem(item(L.t("Fill Selection…"), #selector(showFill(_:)), "f", [.command, .shift]))
         editMenu.addItem(.separator())
         editMenu.addItem(item(L.t("Insert Bytes…"), #selector(showInsert(_:)), "i", [.command, .option]))
         editMenu.addItem(item(L.t("Delete Selection"), #selector(deleteSelectedBytes(_:)), "", []))
+        editMenu.addItem(.separator())
+        editMenu.addItem(item(L.t("Begin Block"), #selector(beginBlockAtCursor(_:)), "1", [.option]))
+        editMenu.addItem(item(L.t("End Block"), #selector(endBlockAtCursor(_:)), "2", [.option]))
 
         // Tools
         let toolsItem = NSMenuItem()
@@ -419,11 +424,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func showSearch(_ sender: Any?) { state.openSearch() }
     @objc private func toggleSearchResults(_ sender: Any?) { state.toggleSearchResults() }
     @objc private func showFind(_ sender: Any?) { state.showFind = true }
+    @objc private func findNextMatch(_ sender: Any?) { state.findNext() }
+    @objc private func findPreviousMatch(_ sender: Any?) { state.findPrevious() }
     @objc private func showGotoSector(_ sender: Any?) { state.showGotoSector = true }
     @objc private func showGotoOffset(_ sender: Any?) { state.showGotoOffset = true }
     @objc private func showFill(_ sender: Any?) { state.showFill = true }
     @objc private func showInsert(_ sender: Any?) { state.showInsert = true }
     @objc private func deleteSelectedBytes(_ sender: Any?) { state.deleteSelection() }
+    @objc private func beginBlockAtCursor(_ sender: Any?) { state.beginBlock(at: state.cursor) }
+    @objc private func endBlockAtCursor(_ sender: Any?) { state.endBlock(at: state.cursor) }
     @objc private func showHash(_ sender: Any?) { state.showHash = true }
     @objc private func showTemplates(_ sender: Any?) { state.showTemplates = true }
     @objc private func loadTemplateFile(_ sender: Any?) { state.loadTemplates() }
