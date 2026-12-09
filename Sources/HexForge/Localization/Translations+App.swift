@@ -43,7 +43,7 @@ extension L10n {
 
         // Alerts
         "Open Raw Device": "打开裸设备",
-        "Enter an absolute device path, e.g. /dev/disk2 or /dev/rdisk2. Devices are opened read-only.": "输入设备的绝对路径，如 /dev/disk2 或 /dev/rdisk2。设备以只读方式打开。",
+        "Enter an absolute device path, e.g. /dev/disk2 or /dev/rdisk2. Devices are opened read-only unless write mode is enabled.": "输入设备的绝对路径，如 /dev/disk2 或 /dev/rdisk2。除非启用写入模式，否则设备以只读方式打开。",
         "Choose Source Device": "选择来源设备",
         "Enter a raw device path, e.g. /dev/rdisk2. Raw (r) devices read faster than buffered ones.": "输入裸设备路径，如 /dev/rdisk2。裸设备（带 r）读取速度比缓冲设备更快。",
         "Use": "使用",

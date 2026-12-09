@@ -52,6 +52,36 @@ enum DiskService {
     /// as the normal user.
     static var isPrivileged: Bool { getuid() == 0 }
 
+    /// Unmounts every volume on the whole disk that owns `path` so raw sector
+    /// writes cannot race with the mounted file system. Returns nil on success,
+    /// or the `diskutil` error text.
+    static func unmountDevice(forPath path: String) -> String? {
+        guard path.hasPrefix("/dev/") else { return nil }
+        // diskutil expects /dev/disk*, not the raw /dev/rdisk* alias.
+        var device = path
+        if device.hasPrefix("/dev/r") {
+            device = "/dev/" + String(device.dropFirst("/dev/r".count))
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+        process.arguments = ["unmountDisk", device]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        do {
+            try process.run()
+        } catch {
+            return error.localizedDescription
+        }
+        process.waitUntilExit()
+        if process.terminationStatus == 0 { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let text = String(data: data, encoding: .utf8) ?? ""
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "diskutil unmountDisk failed (\(process.terminationStatus))" : trimmed
+    }
+
     /// Every attached block device, external hardware first, with each whole
     /// disk immediately followed by its partitions.
     static func list() -> [DiskInfo] {

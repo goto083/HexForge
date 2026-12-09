@@ -209,6 +209,9 @@ struct StatusBarView: View {
             if state.isReadOnly {
                 Text(L.t("READ-ONLY")).foregroundColor(.orange).bold()
             }
+            if state.isWritableDevice {
+                Text(L.t("DEVICE WRITE")).foregroundColor(.red).bold()
+            }
             if state.isDirty {
                 Text(L.t("MODIFIED")).foregroundColor(.red).bold()
             }

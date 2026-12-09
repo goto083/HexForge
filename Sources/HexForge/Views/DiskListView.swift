@@ -23,9 +23,17 @@ struct DiskListView: View {
                 .buttonStyle(.borderless)
             }
 
-            Text(L.t("Pick a whole disk or one of its partitions. Raw devices are opened read-only."))
+            Text(L.t("Pick a whole disk or one of its partitions. Devices are read-only unless write mode is enabled."))
                 .font(.caption)
                 .foregroundColor(.secondary)
+
+            if case .open = state.diskTarget {
+                Toggle(isOn: $state.diskOpenWritable) {
+                    Text(L.t("Allow writing to this device (dangerous)"))
+                        .font(.caption)
+                }
+                .toggleStyle(.checkbox)
+            }
 
             if !DiskService.isPrivileged {
                 HStack(alignment: .top, spacing: 8) {

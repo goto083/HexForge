@@ -128,6 +128,8 @@ final class AppState: ObservableObject {
     // Attached disks, refreshed whenever the pick list opens.
     @Published var disks: [DiskInfo] = []
     @Published var diskTarget: DiskTarget = .open
+    /// When set, the picked device is opened `O_RDWR` so it can be edited.
+    @Published var diskOpenWritable = false
 
     // Detected file format (from magic bytes)
     @Published var detectedFormat: String?
@@ -335,6 +337,8 @@ final class AppState: ObservableObject {
     var fileName: String { document.fileName }
     var isDirty: Bool { document.isDirty }
     var isReadOnly: Bool { document.isReadOnly }
+    /// A raw device opened with `O_RDWR`: edits can be written back on save.
+    var isWritableDevice: Bool { document.isDevice && !document.isReadOnly }
     var hasContent: Bool { document.size > 0 }
 
     var hasSelection: Bool { cursor != anchor }
@@ -486,6 +490,10 @@ final class AppState: ObservableObject {
     /// Deletes the current selection, or the single byte under the cursor.
     func deleteSelection() {
         guard size > 0, !document.isReadOnly else { return }
+        guard !document.isDevice else {
+            statusMessage = L.t("Raw devices only support overwrite edits.")
+            return
+        }
         let range = hasSelection ? selectionRange : cursor..<(cursor + 1)
         document.delete(range: range)
         let newCursor = min(range.lowerBound, max(0, size - 1))
@@ -499,6 +507,10 @@ final class AppState: ObservableObject {
     /// Inserts bytes at the cursor, growing the file.
     func insertBytes(_ bytes: [UInt8]) {
         guard !document.isReadOnly, !bytes.isEmpty else { return }
+        guard !document.isDevice else {
+            statusMessage = L.t("Raw devices only support overwrite edits.")
+            return
+        }
         let position = min(cursor, size)
         document.insert(bytes, at: position)
         anchor = position
@@ -1002,16 +1014,28 @@ final class AppState: ObservableObject {
     func openDevice() {
         let alert = NSAlert()
         alert.messageText = L.t("Open Raw Device")
-        alert.informativeText = L.t("Enter an absolute device path, e.g. /dev/disk2 or /dev/rdisk2. Devices are opened read-only.")
+        alert.informativeText = L.t("Enter an absolute device path, e.g. /dev/disk2 or /dev/rdisk2. Devices are opened read-only unless write mode is enabled.")
+
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
         field.placeholderString = "/dev/rdisk2"
-        alert.accessoryView = field
+
+        let writable = NSButton(checkboxWithTitle: L.t("Allow writing to this device (dangerous)"),
+                                target: nil, action: nil)
+        writable.state = .off
+
+        let stack = NSStackView(views: [field, writable])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        field.widthAnchor.constraint(equalToConstant: 340).isActive = true
+        alert.accessoryView = stack
+
         alert.addButton(withTitle: L.t("Open"))
         alert.addButton(withTitle: L.t("Cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let path = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty else { return }
-        openDevice(at: path)
+        openDevice(at: path, writable: writable.state == .on)
     }
 
     /// Opens a file or raw device by path. Devices are mapped (or read on
@@ -1019,7 +1043,7 @@ final class AppState: ObservableObject {
     /// memory. Returns false (with an alert) on failure so the picker can stay
     /// open instead of looking like nothing happened.
     @discardableResult
-    func openDevice(at path: String) -> Bool {
+    func openDevice(at path: String, writable: Bool = false) -> Bool {
         let url = URL(fileURLWithPath: path)
         var opened = false
         var failureDetail: String?
@@ -1027,7 +1051,7 @@ final class AppState: ObservableObject {
         if path.hasPrefix("/dev/") {
             let length = DiskService.deviceSize(ofPath: path)
             do {
-                try document.loadDevice(url: url, length: length)
+                try document.loadDevice(url: url, length: length, allowWrite: writable)
                 opened = true
             } catch {
                 failureDetail = error.localizedDescription
@@ -1064,6 +1088,7 @@ final class AppState: ObservableObject {
         } else {
             statusMessage = L.f("Opened device %@ (%@)", path, byteCountString(document.size))
         }
+        if isWritableDevice { statusMessage += " · WRITE MODE" }
         scrollToken &+= 1
         bump()
         return true
@@ -1092,6 +1117,7 @@ final class AppState: ObservableObject {
     /// Opens the pick list for `target`, refreshing the device list first.
     func presentDiskList(for target: DiskTarget) {
         diskTarget = target
+        if case .open = target { diskOpenWritable = false }
         refreshDisks()
         showDiskList = true
     }
@@ -1110,7 +1136,7 @@ final class AppState: ObservableObject {
                 promptForAdministratorRights()
                 return false
             }
-            return openDevice(at: disk.rawPath)
+            return openDevice(at: disk.rawPath, writable: diskOpenWritable)
         case .cloneSource:
             cloneSource = disk.rawPath
             if !DiskService.isPrivileged { statusMessage = L.t("Raw devices need administrator rights.") }
@@ -1179,13 +1205,49 @@ final class AppState: ObservableObject {
 
     func save() {
         guard let url = document.url else { saveAs(); return }
+
+        if document.isDevice {
+            guard !document.isReadOnly else {
+                statusMessage = L.t("This device was opened read-only.")
+                return
+            }
+            guard document.isDirty else {
+                statusMessage = L.t("No changes to write.")
+                return
+            }
+            guard confirmDeviceWrite() else { return }
+            if let failure = DiskService.unmountDevice(forPath: url.path) {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = L.t("Could not unmount the device")
+                alert.informativeText = failure + "\n\n" + L.t("Close any app using the volume (Finder, Photos, …) and try again.")
+                alert.addButton(withTitle: L.t("OK"))
+                alert.runModal()
+                statusMessage = L.t("Device write cancelled: volume is still mounted.")
+                return
+            }
+        }
+
         do {
             try document.save(to: url)
-            statusMessage = L.f("Saved %@", url.lastPathComponent)
+            statusMessage = document.isDevice
+                ? L.f("Wrote changes to %@. The volume is unmounted; re-plug it or run diskutil mountDisk.", url.path)
+                : L.f("Saved %@", url.lastPathComponent)
         } catch {
             statusMessage = L.f("Save failed: %@", error.localizedDescription)
         }
         bump()
+    }
+
+    /// Last line of defence before sectors are written back to a real disk.
+    private func confirmDeviceWrite() -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = L.t("Write changes to the raw device?")
+        alert.informativeText = L.t("Writing raw sectors cannot be undone and may destroy the file system. The volume is unmounted before writing. Do not disconnect the device.")
+        alert.addButton(withTitle: L.t("Write"))
+        alert.addButton(withTitle: L.t("Cancel"))
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     func saveAs() {
@@ -1432,6 +1494,10 @@ final class AppState: ObservableObject {
 
         do {
             let outcome = try CryptoTransform.apply(request, to: input)
+            if document.isDevice && outcome.bytes.count != range.count {
+                transformStatus = L.t("Raw devices only support same-length transforms.")
+                return
+            }
             document.replace(range: range, with: outcome.bytes)
             let start = range.lowerBound
             anchor = min(start, max(0, size - 1))

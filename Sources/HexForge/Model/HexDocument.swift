@@ -20,6 +20,12 @@ struct DeviceLoadError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+/// Error raised while writing sectors back to a raw device.
+struct DeviceWriteError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
 // MARK: - Content backings
 
 /// Read access to the document's unedited bytes. Indirection is what lets a
@@ -77,11 +83,12 @@ final class DeviceIO {
         self.mediaLength = mediaLength
     }
 
-    /// Opens `path` read-only. Returns nil (errno preserved) on failure.
+    /// Opens `path`. When `writable` is true the node is opened `O_RDWR` so
+    /// edited sectors can be written back; otherwise it is opened read-only.
     /// `hintedLength` (from DiskArbitration) is preferred; the block-count
     /// ioctl is only consulted when it is missing.
-    static func open(path: String, hintedLength: Int) -> DeviceIO? {
-        let fd = Darwin.open(path, O_RDONLY)
+    static func open(path: String, hintedLength: Int, writable: Bool = false) -> DeviceIO? {
+        let fd = Darwin.open(path, writable ? O_RDWR : O_RDONLY)
         guard fd >= 0 else { return nil }
 
         var blockSize: UInt32 = 512
@@ -143,6 +150,79 @@ final class DeviceIO {
             }
         }
         return Array(UnsafeMutableRawBufferPointer(start: dest, count: done))
+    }
+
+    /// Writes bytes at an arbitrary offset using a sector-aligned
+    /// read-modify-write. Raw nodes reject unaligned `pwrite`, so the whole
+    /// sector span is read, patched in memory and written back.
+    func write(offset: Int, bytes: [UInt8]) throws {
+        guard !bytes.isEmpty else { return }
+        let s = max(1, sectorSize)
+        var written = 0
+        while written < bytes.count {
+            let absolute = offset + written
+            let start = (absolute / s) * s
+            var end = ((absolute + (bytes.count - written) + s - 1) / s) * s
+            if mediaLength > 0 { end = min(end, mediaLength) }
+            let span = end - start
+            guard span > 0 else {
+                throw DeviceWriteError(message: "Write past the end of the device.")
+            }
+
+            var raw: UnsafeMutableRawPointer?
+            guard posix_memalign(&raw, 4096, span) == 0, let buffer = raw else {
+                throw DeviceWriteError(message: "Out of memory.")
+            }
+            defer { free(buffer) }
+
+            var got = 0
+            while got < span {
+                let n = pread(fd, buffer.advanced(by: got), span - got, off_t(start + got))
+                if n > 0 {
+                    got += n
+                } else if n == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    throw DeviceWriteError(message: String(cString: strerror(errno)))
+                }
+            }
+            if got < span {
+                memset(buffer.advanced(by: got), 0, span - got)
+            }
+
+            let patchAt = absolute - start
+            let patchLength = min(bytes.count - written, span - patchAt)
+            guard patchLength > 0 else { break }
+            bytes.withUnsafeBytes { source in
+                if let base = source.baseAddress {
+                    memcpy(buffer.advanced(by: patchAt), base.advanced(by: written), patchLength)
+                }
+            }
+
+            var put = 0
+            while put < span {
+                let n = pwrite(fd, buffer.advanced(by: put), span - put, off_t(start + put))
+                if n > 0 {
+                    put += n
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    throw DeviceWriteError(message: String(cString: strerror(errno)))
+                }
+            }
+            written += patchLength
+        }
+    }
+
+    /// Flushes the drive cache so a power loss cannot undo the write.
+    func flush() throws {
+        if fcntl(fd, F_FULLFSYNC) < 0 {
+            if fsync(fd) != 0 {
+                throw DeviceWriteError(message: String(cString: strerror(errno)))
+            }
+        }
     }
 }
 
@@ -319,6 +399,10 @@ final class HexDocument {
     private(set) var isReadOnly = false
     private(set) var isDirty = false
     private(set) var size = 0
+    /// True when the document is a raw device node rather than a file.
+    private(set) var isDevice = false
+    /// Kept open for sector-aligned write-back (nil for files).
+    private var deviceIO: DeviceIO?
 
     private var backing: ContentBacking = DataBacking(Data())
     private var chunks: [Chunk] = []
@@ -352,6 +436,8 @@ final class HexDocument {
         undoStack.removeAll()
         redoStack.removeAll()
         isDirty = false
+        isDevice = false
+        deviceIO = nil
         editGeneration &+= 1
 
         guard let url else {
@@ -391,16 +477,20 @@ final class HexDocument {
         load(url: url)
     }
 
-    /// Opens a raw device, read-only, without ever loading it all into memory.
+    /// Opens a raw device without ever loading it all into memory.
     ///
-    /// Strategy:
+    /// When `allowWrite` is true the node is opened `O_RDWR` and the document
+    /// stays editable; writes go back through sector-aligned `pwrite` on save.
+    /// Opening for writing needs root, so callers run the app with `sudo`.
+    ///
+    /// Read strategy:
     /// 1. `mmap` the raw `/dev/rdisk*` node (works on systems whose character
     ///    device implements mapping).
     /// 2. `mmap` the buffered `/dev/disk*` block node (raw node often returns
     ///    ENODEV while the block node maps).
     /// 3. Windowed, sector-aligned `pread` with a bounded LRU cache — always
     ///    works, memory stays flat for TB-class media.
-    func loadDevice(url: URL, length: Int64) throws {
+    func loadDevice(url: URL, length: Int64, allowWrite: Bool = false) throws {
         resetForLoad()
 
         let rawPath = url.path
@@ -413,7 +503,7 @@ final class HexDocument {
         var primary: DeviceIO?
         var reasons: [String] = []
         for path in candidates {
-            if let io = DeviceIO.open(path: path, hintedLength: hinted) {
+            if let io = DeviceIO.open(path: path, hintedLength: hinted, writable: allowWrite) {
                 primary = io
                 break
             }
@@ -427,6 +517,7 @@ final class HexDocument {
             throw DeviceLoadError(message: "Unknown device size (DAMediaSize and block-count ioctl both returned 0).")
         }
         let count = io.mediaLength
+        deviceIO = io
 
         // Tier 1/2: explicit mapping, whole pages only. The tail past the last
         // mapped page is served with pread by MappedDeviceBacking.
@@ -435,14 +526,14 @@ final class HexDocument {
         if mappedLength > 0 {
             if let data = mapDevice(io.fd, length: mappedLength) {
                 backing = MappedDeviceBacking(mapped: data, io: io, count: count)
-                finalizeDeviceLoad(url: url, count: count)
+                finalizeDeviceLoad(url: url, count: count, writable: allowWrite)
                 return
             }
             for path in candidates where path != io.path {
-                if let second = DeviceIO.open(path: path, hintedLength: count),
+                if let second = DeviceIO.open(path: path, hintedLength: count, writable: allowWrite),
                    let data = mapDevice(second.fd, length: mappedLength) {
                     backing = MappedDeviceBacking(mapped: data, io: second, count: count)
-                    finalizeDeviceLoad(url: url, count: count)
+                    finalizeDeviceLoad(url: url, count: count, writable: allowWrite)
                     return
                 }
             }
@@ -450,7 +541,7 @@ final class HexDocument {
 
         // Tier 3: on-demand aligned pread with a bounded window.
         backing = RawDeviceBacking(io: io, count: count)
-        finalizeDeviceLoad(url: url, count: count)
+        finalizeDeviceLoad(url: url, count: count, writable: allowWrite)
     }
 
     private func resetForLoad() {
@@ -462,13 +553,16 @@ final class HexDocument {
         isDirty = false
         url = nil
         isReadOnly = false
+        isDevice = false
+        deviceIO = nil
         editGeneration &+= 1
         rebuildIndex()
     }
 
-    private func finalizeDeviceLoad(url: URL, count: Int) {
+    private func finalizeDeviceLoad(url: URL, count: Int, writable: Bool) {
         self.url = url
-        isReadOnly = true
+        isDevice = true
+        isReadOnly = !writable
         chunks = [.original(offset: 0, count: count)]
         rebuildIndex()
     }
@@ -544,6 +638,9 @@ final class HexDocument {
         let lo = max(0, range.lowerBound)
         let hi = min(size, range.upperBound)
         guard lo <= hi else { return }
+        // A raw device cannot grow or shrink: only same-length replacements
+        // keep every later sector at its original offset.
+        if isDevice { guard values.count == hi - lo else { return } }
         let newChunks: [Chunk] = values.isEmpty ? [] : [.bytes(values)]
         replace(range: lo..<hi, with: newChunks, recordUndo: true)
     }
@@ -558,18 +655,19 @@ final class HexDocument {
                 recordUndo: true)
     }
 
-    /// Inserts bytes at `offset`, growing the content.
+    /// Inserts bytes at `offset`, growing the content. Not allowed on raw
+    /// devices: sector positions must stay put, only overwrites are safe.
     func insert(_ values: [UInt8], at offset: Int) {
-        guard !isReadOnly, !values.isEmpty else { return }
+        guard !isReadOnly, !isDevice, !values.isEmpty else { return }
         let position = max(0, min(offset, size))
         replace(range: position..<position,
                 with: [.bytes(values)],
                 recordUndo: true)
     }
 
-    /// Deletes the given range, shrinking the content.
+    /// Deletes the given range, shrinking the content. Not allowed on devices.
     func delete(range: Range<Int>) {
-        guard !isReadOnly else { return }
+        guard !isReadOnly, !isDevice else { return }
         let lo = max(0, range.lowerBound)
         let hi = min(size, range.upperBound)
         guard lo < hi else { return }
@@ -713,6 +811,10 @@ final class HexDocument {
     // MARK: - Saving
 
     func save(to destination: URL) throws {
+        if isDevice, destination == url {
+            try saveToDevice()
+            return
+        }
         if isReadOnly && destination == url {
             throw DocumentError.readOnly
         }
@@ -758,5 +860,40 @@ final class HexDocument {
         succeeded = true
 
         load(url: destination)
+    }
+
+    /// Writes the edited bytes back to the raw device.
+    ///
+    /// Only overwrite edits exist on a device, so every `.original` chunk still
+    /// sits at its own offset and only `.bytes` chunks need writing. Each chunk
+    /// goes through a sector-aligned read-modify-write, then the drive cache is
+    /// flushed. The device is re-opened afterwards because the read mapping is
+    /// private and would otherwise keep serving stale sectors.
+    private func saveToDevice() throws {
+        guard isDevice, let io = deviceIO, !isReadOnly else {
+            throw DocumentError.readOnly
+        }
+
+        var position = 0
+        var wrote = false
+        for chunk in chunks {
+            switch chunk {
+            case .original(let base, let count):
+                guard base == position else {
+                    throw DeviceWriteError(message: "Structural edits are not supported on raw devices.")
+                }
+                position += count
+            case .bytes(let values):
+                try io.write(offset: position, bytes: values)
+                position += values.count
+                wrote = true
+            }
+        }
+        if wrote { try io.flush() }
+
+        let length = size
+        if let destination = url {
+            try loadDevice(url: destination, length: Int64(length), allowWrite: true)
+        }
     }
 }
